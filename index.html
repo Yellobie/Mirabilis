@@ -378,6 +378,8 @@ var SCHEMA = {
       {k:"age",      l:"Âge", t:"text"},
       {k:"role",     l:"Rôle narratif", t:"select",
         opts:["","Protagoniste","Antagoniste","Secondaire","Figurant","Mentor","Allié"]},
+      {k:"camp",     l:"Camp", t:"select",
+        opts:["","Héros","Méchant","Neutre","Ambigu"], hint:"Sert de filtre rapide dans la liste"},
       {g:"Apparence"},
       {k:"appearance", l:"Description physique", t:"area"},
       {g:"Psychologie"},
@@ -436,8 +438,8 @@ var SCHEMA = {
     fields:[
       {g:"Identité"},
       {k:"title", l:"Titre", t:"text"},
-      {k:"date",  l:"Date fictive", t:"text", hint:"Date du monde, ou position relative (« peu après la chute »)"},
       {k:"order", l:"Ordre chronologique", t:"num", hint:"Sert à trier la frise quand la date est floue"},
+      {k:"date",  l:"Date fictive", t:"text", hint:"Date du monde, ou position relative (« peu après la chute »)"},
       {g:"Contenu"},
       {k:"description",  l:"Description / ce qui se passe", t:"area"},
       {k:"consequences", l:"Conséquences / impact sur l'intrigue", t:"area"},
@@ -1317,11 +1319,9 @@ function viewHome(){
   var inner = el("div","sky__inner");
   inner.appendChild(el("div","sky__eyebrow","Mira"));
   var h = el("h1","sky__title serif");
-  var nb = DB.projects.length;
-  var mots = ["Aucun monde","Un monde","Deux mondes","Trois mondes","Quatre mondes","Cinq mondes"];
-  h.textContent = (mots[nb] || (nb + " mondes")) + (nb>1 ? " en cours" : " en cours");
+  h.textContent = "Bienvenue dans l'infini";
   inner.appendChild(h);
-  inner.appendChild(el("p","sky__sub","Toutes tes notes tiennent ici, hors de Messenger."));
+  inner.appendChild(el("p","sky__sub","L'avenir se construit lettre après lettre"));
   sky.appendChild(inner);
   app.appendChild(sky);
   setTimeout(function(){ starfield(cv); }, 0);
@@ -1715,6 +1715,39 @@ function viewList(pid, kind, arcId){
     w.appendChild(togg);
   }
 
+  var campFilter = "";
+  var campRow = null;
+  if(kind==="characters"){
+    var camps = ["Héros","Méchant","Neutre","Ambigu"];
+    var used = {};
+    p.characters.forEach(function(c){ if(c.camp) used[c.camp]=1; });
+    // on n'affiche que les camps réellement utilisés, plus "Tous"
+    var present = camps.filter(function(c){ return used[c]; });
+    if(present.length){
+      campRow = el("div","pool"); campRow.style.marginBottom = "14px";
+      var mkC = function(label, value){
+        var b = el("button", null, label);
+        b.onclick = function(){ campFilter = (campFilter===value?"":value); draw(); paintCamps(); };
+        return b;
+      };
+      campRow.appendChild(mkC("Tous",""));
+      present.forEach(function(c){ campRow.appendChild(mkC(c, c)); });
+      w.appendChild(campRow);
+    }
+  }
+  function paintCamps(){
+    if(!campRow) return;
+    var btns = campRow.querySelectorAll("button");
+    var vals = [""].concat(["Héros","Méchant","Neutre","Ambigu"].filter(function(c){
+      var u=false; p.characters.forEach(function(x){ if(x.camp===c) u=true; }); return u;
+    }));
+    for(var i=0;i<btns.length;i++){
+      var on = vals[i]===campFilter;
+      btns[i].style.color = on ? p.accent : "";
+      btns[i].style.borderColor = on ? p.accent : "";
+    }
+  }
+
   var tagRow = null;
   if(kind==="notes"){
     var tags = allTags(p);
@@ -1745,6 +1778,7 @@ function viewList(pid, kind, arcId){
 
   function matches(o){
     if(!inArc(o, arcId, withGeneral)) return false;
+    if(campFilter && o.camp!==campFilter) return false;
     if(tagFilter && (o.tags||[]).indexOf(tagFilter)<0) return false;
     if(!query) return true;
     var q = query.toLowerCase(), hit = false;
@@ -1785,6 +1819,15 @@ function viewList(pid, kind, arcId){
         if(o.aliases) bits.push("« " + o.aliases + " »");
         if(bits.length) c.appendChild(el("div","card__sub", bits.join(" · ")));
         if(o.motivation) c.appendChild(el("div","card__body", o.motivation));
+        if(o.camp){
+          var cf = el("div","card__foot");
+          var col = {"Héros":"#6BA6F2","Méchant":"#E4867A","Neutre":"#948CB4","Ambigu":"#C98BD8"}[o.camp] || "#948CB4";
+          var pastille = el("span","chip chip--static", o.camp);
+          pastille.style.color = col;
+          pastille.style.borderColor = col;
+          cf.appendChild(pastille);
+          c.appendChild(cf);
+        }
       }
       else if(kind==="locations"){
         var sub = [];
@@ -1828,7 +1871,7 @@ function viewList(pid, kind, arcId){
   }
 
   inp.oninput = function(){ query = inp.value.trim(); draw(); };
-  draw(); paintTags();
+  draw(); paintTags(); paintCamps();
 
   var fab = el("button","fab");
   fab.style.setProperty("--pj", p.accent);
