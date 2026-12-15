@@ -35,6 +35,7 @@ body{
   font-size:16px;
   line-height:1.5;
   overscroll-behavior-y:none;
+  overflow-anchor:none;   /* empêche Firefox de "suivre" un élément quand la case de texte grandit */
   padding-bottom:env(safe-area-inset-bottom);
 }
 .serif{font-family:"Fraunces",Georgia,"Times New Roman",serif}
@@ -612,7 +613,21 @@ var Drive = (function(){
     try{ tokenClient.requestAccessToken({ prompt:"", hint: owner() || undefined }); }catch(e){}
   }
 
-  function deepEq(a,b){ return JSON.stringify(a) === JSON.stringify(b); }
+  /* comparaison indépendante de l'ordre des clés (évite de faux conflits) */
+  function canon(v){
+    if(Array.isArray(v)) return "[" + v.map(canon).join(",") + "]";
+    if(v && typeof v === "object"){
+      return "{" + Object.keys(v).sort().map(function(k){ return JSON.stringify(k) + ":" + canon(v[k]); }).join(",") + "}";
+    }
+    return JSON.stringify(v === undefined ? null : v);
+  }
+  function deepEq(a,b){ return canon(a) === canon(b); }
+  /* copie src dans target en gardant le même objet (les écrans ouverts restent branchés dessus) */
+  function adoptInto(target, src){
+    Object.keys(target).forEach(function(k){ if(!(k in src)) delete target[k]; });
+    Object.keys(src).forEach(function(k){ target[k] = src[k]; });
+    return target;
+  }
   function indexById(arr){ var m={}; (arr||[]).forEach(function(x){ m[x.id]=x; }); return m; }
   function loadSnapshot(){
     try{ var raw = localStorage.getItem(SNAPSHOT_KEY); return raw ? JSON.parse(raw) : null; }catch(e){ return null; }
@@ -630,7 +645,7 @@ var Drive = (function(){
       var L=lm[id], R=rm[id], B=bm[id];
       if(L && R){
         if(deepEq(L,R)){ out.push(L); return; }
-        if(B && deepEq(L,B)){ out.push(R); return; }
+        if(B && deepEq(L,B)){ out.push(adoptInto(L,R)); return; }
         if(B && deepEq(R,B)){ out.push(L); return; }
         var s1={__conflict:true,id:id}; out.push(s1);
         conflicts.push({ctx:ctx,id:id,local:L,remote:R,type:"edit",slotArr:out});
@@ -661,19 +676,21 @@ var Drive = (function(){
     Object.keys(ids).forEach(function(id){
       var L=lm[id], R=rm[id], B=bm[id];
       if(L && R){
-        var proj={id:id};
+        var fields={};
         ["name","accent"].forEach(function(f){
-          if(L[f]===R[f]) proj[f]=L[f];
-          else if(B && L[f]===B[f]) proj[f]=R[f];
-          else if(B && R[f]===B[f]) proj[f]=L[f];
-          else proj[f]=L[f];
+          if(L[f]===R[f]) fields[f]=L[f];
+          else if(B && L[f]===B[f]) fields[f]=R[f];
+          else if(B && R[f]===B[f]) fields[f]=L[f];
+          else fields[f]=L[f];
         });
+        var ctxName = fields.name;
         KINDS.forEach(function(k){
-          proj[k] = mergeItemArray(L[k]||[], R[k]||[], (B&&B[k])||[], conflicts, {projectId:id, projectName:proj.name, kind:k});
+          fields[k] = mergeItemArray(L[k]||[], R[k]||[], (B&&B[k])||[], conflicts, {projectId:id, projectName:ctxName, kind:k});
         });
-        proj.arcs = mergeItemArray(L.arcs||[], R.arcs||[], (B&&B.arcs)||[], conflicts, {projectId:id, projectName:proj.name, kind:"arcs"});
-        proj.arcs.sort(function(a,b){ return (a.order||0)-(b.order||0); });
-        out.push(proj);
+        fields.arcs = mergeItemArray(L.arcs||[], R.arcs||[], (B&&B.arcs)||[], conflicts, {projectId:id, projectName:ctxName, kind:"arcs"});
+        fields.arcs.sort(function(a,b){ return (a.order||0)-(b.order||0); });
+        // appliqué plus tard (après résolution d'éventuels conflits) dans l'objet projet existant
+        out.push({__apply:L, fields:fields});
         return;
       }
       if(L && !R){ if(!B || !deepEq(L,B)) out.push(L); return; }
@@ -682,12 +699,23 @@ var Drive = (function(){
     return out;
   }
 
+  function applyProjects(planned){
+    return planned.map(function(e){
+      if(e && e.__apply){
+        var L = e.__apply;
+        KINDS.concat(["name","accent","arcs"]).forEach(function(k){ L[k] = e.fields[k]; });
+        return L;
+      }
+      return e;
+    });
+  }
+
   function finalizeConflicts(conflicts){
     conflicts.forEach(function(c){
       var idx = c.slotArr.findIndex(function(x){ return x && x.__conflict && x.id===c.id; });
       if(idx<0) return;
       if(c.type==="edit"){
-        c.slotArr[idx] = c.resolution==="remote" ? c.remote : c.local;
+        c.slotArr[idx] = c.resolution==="remote" ? adoptInto(c.local, c.remote) : c.local;
       }else if(c.type==="delete_remote"){
         if(c.resolution==="delete") c.slotArr.splice(idx,1);
         else c.slotArr[idx] = c.local;
@@ -738,14 +766,22 @@ var Drive = (function(){
       scope: SCOPE,
       callback: function(resp){
         if(resp && resp.access_token){
+          var isRenewal = !!fileId && sessionValid();
           accessToken = resp.access_token;
           tokenExpiry = Date.now() + (Number(resp.expires_in||3300) * 1000);
           cacheToken();
           scheduleRefresh();
-          verifyOwnerThen(afterAuth);
+          if(isRenewal){
+            // simple renouvellement : pas de rechargement d'écran, juste une synchro en fond
+            touchSession();
+            setStatus("synced");
+            scheduleSync();
+          }else{
+            verifyOwnerThen(afterAuth);
+          }
         }else{
           setStatus(sessionValid() ? "error" : "off");
-          render();
+          refreshView();
         }
       }
     });
@@ -875,61 +911,94 @@ var Drive = (function(){
       .then(function(id){ return id || createFolder(FOLDER_NAME); })
       .then(function(id){ folderId = id; return findFile(FILE_NAME, folderId, false); })
       .then(function(id){
-        if(id){ fileId = id; cacheToken(); return syncFull(function(){ render(); }); }
-        return createDataFile(folderId, JSON.stringify(DB)).then(function(newId){
-          fileId = newId; cacheToken(); saveSnapshot(DB); setStatus("synced"); render();
+        if(id){ fileId = id; cacheToken(); return syncFull(); }
+        var payload = JSON.stringify(DB);
+        return createDataFile(folderId, payload).then(function(newId){
+          fileId = newId; cacheToken(); saveSnapshot(JSON.parse(payload)); setStatus("synced"); refreshView();
         });
       })
-      .then(function(){ if(!email) fetchProfile().then(render); })
+      .then(function(){ if(!email) fetchProfile().then(function(){ paintSyncPill(); }); })
       .catch(function(err){ handleError(err); });
   }
 
+  /* Une seule synchro à la fois : une demande pendant une synchro en cours est rejouée juste après. */
+  var syncBusy = false, syncAgain = false, againCbs = [];
+
   function syncFull(cb, background){
     if(!accessToken || !fileId){ cb && cb(false, "pas connecté"); return; }
+    if(syncBusy){ syncAgain = true; if(cb) againCbs.push(cb); return; }
+    syncBusy = true;
     setStatus("syncing");
+    var changedByRemote = false;
+
+    function persistLocal(){ try{ localStorage.setItem(STORE_KEY, JSON.stringify(DB)); }catch(e){} }
+    /* la "version commune" n'est enregistrée qu'une fois l'envoi vers Drive réussi */
+    function upload(){
+      var payload = JSON.stringify(DB);
+      return uploadFile(fileId, payload).then(function(){ saveSnapshot(JSON.parse(payload)); });
+    }
+
     downloadFile(fileId).then(function(text){
       var remoteDB;
       try{ remoteDB = JSON.parse(text); }catch(e){ remoteDB = null; }
-      if(!remoteDB || !Array.isArray(remoteDB.projects)) remoteDB = DB;
+      if(!remoteDB || !Array.isArray(remoteDB.projects)) return upload();
 
       var baseline = loadSnapshot();
       if(!baseline){
+        // premier branchement de cet appareil : on adopte le Drive tel quel
+        remoteDB.projects.forEach(function(p){
+          KINDS.forEach(function(k){ if(!Array.isArray(p[k])) p[k]=[]; });
+          if(!Array.isArray(p.arcs)) p.arcs = [];
+        });
         DB = remoteDB;
-        try{ localStorage.setItem(STORE_KEY, JSON.stringify(DB)); }catch(e){}
-        saveSnapshot(DB);
-        return uploadFile(fileId, JSON.stringify(DB));
+        changedByRemote = true;
+        persistLocal();
+        saveSnapshot(remoteDB);
+        return null;
       }
-      if(deepEq(DB, remoteDB)){
-        saveSnapshot(DB);
-        return Promise.resolve();
+      if(deepEq(DB.projects, remoteDB.projects)){
+        saveSnapshot(remoteDB);
+        return null;
       }
+      var before = canon(DB.projects);
       var conflicts = [];
-      var mergedProjects = mergeProjects(DB.projects, remoteDB.projects, baseline.projects||[], conflicts);
-      var merged = { version:1, updatedAt:Date.now(), projects:mergedProjects };
-      if(!conflicts.length){
-        DB = merged;
-        try{ localStorage.setItem(STORE_KEY, JSON.stringify(DB)); }catch(e){}
-        saveSnapshot(DB);
-        return uploadFile(fileId, JSON.stringify(DB));
+      var planned = mergeProjects(DB.projects, remoteDB.projects, baseline.projects||[], conflicts);
+
+      function finish(){
+        DB.projects = applyProjects(planned);
+        changedByRemote = canon(DB.projects) !== before;
+        persistLocal();
+        // si le Drive a déjà exactement le résultat, inutile de le renvoyer
+        if(deepEq(DB.projects, remoteDB.projects)){ saveSnapshot(remoteDB); return null; }
+        return upload();
       }
+      if(!conflicts.length) return finish();
       return new Promise(function(resolve, reject){
         showConflictSheet(conflicts, function(){
           finalizeConflicts(conflicts);
-          DB = merged;
-          try{ localStorage.setItem(STORE_KEY, JSON.stringify(DB)); }catch(e){}
-          saveSnapshot(DB);
-          uploadFile(fileId, JSON.stringify(DB)).then(resolve).catch(reject);
+          Promise.resolve(finish()).then(resolve).catch(reject);
         });
       });
     }).then(function(){
       setStatus("synced");
-      if(!background) render();
-      cb && cb(true);
+      touchSession();
+      if(changedByRemote || !background) refreshView();
+      done(true);
     }).catch(function(err){
-      var detail = (err && err.code) ? ("code HTTP " + err.code + (err.message?(" — "+err.message):"")) : (err && err.message) || "erreur inconnue";
+      var detail = (err && err.code) ? ("code HTTP " + err.code + (err.message?(" — "+err.message):"")) : (err && err.message) || "hors ligne";
       handleError(err, true);
-      cb && cb(false, detail);
+      done(false, detail);
     });
+
+    function done(ok, detail){
+      syncBusy = false;
+      cb && cb(ok, detail);
+      if(syncAgain){
+        syncAgain = false;
+        var cbs = againCbs; againCbs = [];
+        syncFull(cbs.length ? function(o,d){ cbs.forEach(function(f){ f(o,d); }); } : null, !cbs.length);
+      }
+    }
   }
 
   function scheduleSync(){
@@ -943,12 +1012,14 @@ var Drive = (function(){
 
   function handleError(err, quiet){
     if(err && err.code===401){
+      // jeton expiré : on en redemande un en silence, la synchro reprendra toute seule
       accessToken = null; cacheToken();
       setStatus("off");
+      if(sessionValid() && navigator.onLine) silentRefresh();
     }else{
       setStatus("error");
     }
-    if(!quiet) render();
+    if(!quiet) refreshView();
   }
 
   window.addEventListener("online", function(){ if(accessToken) scheduleSync(); });
@@ -982,8 +1053,9 @@ var Drive = (function(){
       .then(function(id){ folderId = id; return findFile(FILE_NAME, folderId, false); })
       .then(function(id){
         if(id){ fileId=id; cacheToken(); syncFull(cb); return; }
-        return createDataFile(folderId, JSON.stringify(DB)).then(function(newId){
-          fileId=newId; cacheToken(); saveSnapshot(DB); setStatus("synced"); cb(true);
+        var payload = JSON.stringify(DB);
+        return createDataFile(folderId, payload).then(function(newId){
+          fileId=newId; cacheToken(); saveSnapshot(JSON.parse(payload)); setStatus("synced"); cb(true);
         });
       })
       .catch(function(err){
@@ -1074,9 +1146,43 @@ function topbar(title, opts){
   }
   return bar;
 }
-function autogrow(ta){
+/* Agrandit la case à la taille de son texte.
+   Pour mesurer, la case est brièvement réduite : sur une longue note, la page rétrécissait
+   d'un coup et Firefox la faisait défiler. On fige la hauteur de page et la position
+   de défilement pendant la mesure. */
+function autogrow(ta, min){
+  min = min || 52;
+  var x = window.scrollX, y = window.scrollY;
+  var holder = document.documentElement;
+  var prevMin = holder.style.minHeight;
+  holder.style.minHeight = holder.scrollHeight + "px";
   ta.style.height = "auto";
-  ta.style.height = Math.max(ta.scrollHeight, 52) + "px";
+  ta.style.height = Math.max(ta.scrollHeight + 2, min) + "px";
+  holder.style.minHeight = prevMin;
+  if(window.scrollX !== x || window.scrollY !== y) window.scrollTo(x, y);
+}
+
+/* Redessine l'écran courant sans le remonter en haut, et jamais pendant qu'une case est en cours d'écriture. */
+var pendingRefresh = false;
+function refreshView(){
+  var ae = document.activeElement;
+  if(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && document.body.contains(ae)){
+    if(!pendingRefresh){
+      pendingRefresh = true;
+      ae.addEventListener("blur", function(){
+        pendingRefresh = false;
+        setTimeout(function(){
+          var a2 = document.activeElement;
+          if(!(a2 && /^(INPUT|TEXTAREA|SELECT)$/.test(a2.tagName))) refreshView();
+        }, 0);
+      }, {once:true});
+    }
+    return;
+  }
+  if(document.querySelector(".overlay")) return;   // un sélecteur ou une fenêtre est ouvert
+  var y = window.scrollY;
+  render();
+  window.scrollTo(0, y);
 }
 function fmtDate(ts){
   if(!ts) return "";
@@ -1996,9 +2102,9 @@ function buildField(f, o, pid, kind, touch, p){
     ta.value = o[f.k] || "";
     if(f.ph) ta.placeholder = f.ph;
     if(f.big){ ta.style.minHeight = "180px"; ta.style.fontSize = "16px"; }
-    ta.oninput = function(){ o[f.k] = ta.value; autogrow(ta); touch(); };
+    ta.oninput = function(){ o[f.k] = ta.value; autogrow(ta, f.big ? 180 : 52); touch(); };
     box.appendChild(ta);
-    setTimeout(function(){ autogrow(ta); if(f.big) ta.style.height = Math.max(ta.scrollHeight,180)+"px"; },0);
+    setTimeout(function(){ autogrow(ta, f.big ? 180 : 52); },0);
   }
   else if(f.t==="select"){
     var sl = document.createElement("select");
